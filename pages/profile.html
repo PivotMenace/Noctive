@@ -1320,7 +1320,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
     import { getAuth, onAuthStateChanged, setPersistence, browserLocalPersistence, signOut } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+    import { getFirestore, collection, deleteDoc, doc, getDoc, getDocs, query, setDoc, serverTimestamp, where } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
     import { isAdminIdentity } from "../js/admin-config.js";
     import { normalizeUsername } from "../js/username-utils.js";
 
@@ -1816,6 +1816,74 @@
       return Number(fallbackCount ?? 0);
     }
 
+    function getFollowDocumentId(followerUid, targetUid) {
+      return `${encodeURIComponent(String(followerUid || '').trim())}__${encodeURIComponent(String(targetUid || '').trim())}`;
+    }
+
+    async function getProfileFollowStats(targetUid, viewerUid = '') {
+      const followingUid = String(targetUid || '').trim();
+      const followerUid = String(viewerUid || '').trim();
+      if (!followingUid || normalizeUid(followingUid) === 'guest') {
+        return { followers: 0, following: 0, viewerIsFollowing: false, isMutual: false };
+      }
+
+      try {
+        const follows = collection(db, 'Follows');
+        const [followersSnapshot, followingSnapshot] = await Promise.all([
+          getDocs(query(follows, where('followingUid', '==', followingUid))),
+          getDocs(query(follows, where('followerUid', '==', followingUid)))
+        ]);
+        const viewerIsFollowing = !!followerUid && followersSnapshot.docs.some((followDoc) => {
+          return String(followDoc.data()?.followerUid || '').trim() === followerUid;
+        });
+        const targetFollowsViewer = !!followerUid && followingSnapshot.docs.some((followDoc) => {
+          return String(followDoc.data()?.followingUid || '').trim() === followerUid;
+        });
+
+        return {
+          followers: followersSnapshot.size,
+          following: followingSnapshot.size,
+          viewerIsFollowing,
+          isMutual: viewerIsFollowing && targetFollowsViewer
+        };
+      } catch (error) {
+        console.error('Could not load shared follow counts:', error);
+        const targetKey = normalizeUid(followingUid);
+        const viewerKey = normalizeUid(followerUid);
+        return {
+          followers: getFollowerCount(targetKey),
+          following: getResolvedFollowingCount(targetKey, 0),
+          viewerIsFollowing: isFollowingProfile(viewerKey, targetKey),
+          isMutual: isMutualFollow(viewerKey, targetKey)
+        };
+      }
+    }
+
+    async function setSharedFollow(viewerUid, targetUid, shouldFollow) {
+      const followerUid = String(viewerUid || '').trim();
+      const followingUid = String(targetUid || '').trim();
+      const followerKey = normalizeUid(followerUid);
+      const targetKey = normalizeUid(followingUid);
+      if (!followerUid || !followingUid || !followerKey || !targetKey || followerKey === targetKey) return false;
+
+      const followRef = doc(db, 'Follows', getFollowDocumentId(followerUid, followingUid));
+      if (shouldFollow) {
+        await setDoc(followRef, {
+          followerUid,
+          followingUid,
+          createdAt: serverTimestamp()
+        });
+      } else {
+        await deleteDoc(followRef);
+      }
+
+      const localFollowing = getFollowingSet(followerKey);
+      if (shouldFollow) localFollowing.add(targetKey);
+      else localFollowing.delete(targetKey);
+      saveFollowingSet(followerKey, localFollowing);
+      return shouldFollow;
+    }
+
     function syncFollowButton(view) {
       const followBtn = document.getElementById('profileFollowBtn');
       if (!followBtn) return;
@@ -1826,7 +1894,9 @@
       followBtn.toggleAttribute('hidden', !shouldShow);
       if (!shouldShow) return;
 
-      const following = isFollowingProfile(viewerUid, targetUid);
+      const following = typeof view?.followStats?.viewerIsFollowing === 'boolean'
+        ? view.followStats.viewerIsFollowing
+        : isFollowingProfile(viewerUid, targetUid);
       followBtn.textContent = following ? 'Unfollow' : 'Follow';
       followBtn.classList.toggle('primary-btn', following);
       followBtn.classList.toggle('secondary-btn', !following);
@@ -2033,6 +2103,51 @@
       }
     }
 
+    async function getProfilePostCount(view, fallbackCount = 0) {
+      const profile = view?.profile || {};
+      const ownerIds = new Set([
+        view?.postOwnerUid,
+        view?.uid,
+        profile.profileUid
+      ].map(normalizeUid).filter((value) => value && value !== 'guest'));
+      const ownerEmails = new Set([
+        view?.user?.email,
+        profile.email
+      ].map((value) => String(value || '').trim().toLowerCase()).filter(Boolean));
+      const ownerUsernames = new Set([
+        profile.username,
+        view?.user?.email?.split('@')[0]
+      ].map((value) => String(value || '').trim()).filter(Boolean)
+        .map((value) => normalizeUsername(value).toLowerCase()));
+
+      if (!ownerIds.size && !ownerEmails.size && !ownerUsernames.size) return 0;
+
+      try {
+        const postsSnapshot = await getDocs(collection(db, 'Posts'));
+        let count = 0;
+
+        postsSnapshot.forEach((postDoc) => {
+          const post = postDoc.data() || {};
+          const postUid = normalizeUid(post.uid);
+          const postEmail = String(post.email || '').trim().toLowerCase();
+          const rawPostUsername = String(post.username || '').trim();
+          const postUsername = rawPostUsername ? normalizeUsername(rawPostUsername).toLowerCase() : '';
+          if (
+            (postUid && ownerIds.has(postUid))
+            || (postEmail && ownerEmails.has(postEmail))
+            || (postUsername && ownerUsernames.has(postUsername))
+          ) {
+            count += 1;
+          }
+        });
+
+        return count;
+      } catch (error) {
+        console.error('Could not count profile posts:', error);
+        return Number(fallbackCount) || 0;
+      }
+    }
+
     function createUnknownPublicProfile(uid) {
       const safeUid = normalizeUid(uid) || 'unknown';
       const shortUid = safeUid.length > 8 ? safeUid.slice(0, 8).toUpperCase() : safeUid.toUpperCase();
@@ -2064,9 +2179,11 @@
     }
 
     async function resolveProfileView(user) {
-      const requestedUid = normalizeUid(requestedProfileUid);
+      const rawRequestedUid = String(requestedProfileUid || '').trim();
+      const rawFallbackUid = String(getLastSignedInUid() || '').trim();
+      const requestedUid = normalizeUid(rawRequestedUid);
       const ownUid = normalizeUid(user?.uid);
-      const fallbackUid = normalizeUid(getLastSignedInUid());
+      const fallbackUid = normalizeUid(rawFallbackUid);
 
       if (!requestedUid || (ownUid && requestedUid === ownUid) || (!ownUid && fallbackUid && requestedUid === fallbackUid)) {
         const ownProfile = getStoredProfile(user);
@@ -2077,6 +2194,7 @@
         return {
           isOwnProfile: true,
           uid: activeUid || 'guest',
+          postOwnerUid: user?.uid || rawFallbackUid || 'guest',
           user,
           profile: ownProfile
         };
@@ -2087,6 +2205,7 @@
         return {
           isOwnProfile: false,
           uid: requestedUid,
+          postOwnerUid: rawRequestedUid,
           user: null,
           profile: remoteProfile
         };
@@ -2095,6 +2214,7 @@
       return {
         isOwnProfile: false,
         uid: requestedUid,
+        postOwnerUid: rawRequestedUid,
         user: null,
         profile: getPublicProfile(requestedUid) || createUnknownPublicProfile(requestedUid)
       };
@@ -2144,12 +2264,12 @@
       return `/${raw.replace(/^\/+/, '')}`;
     }
 
-    function buildAvatar(containerId, profile, fallbackName) {
+    function buildAvatar(containerId, profile, fallbackName, fallbackAvatar = '') {
       const box = document.getElementById(containerId);
       if (!box) return;
       box.innerHTML = '';
 
-      const avatarSource = profile.avatar?.trim() || currentAuthUser?.photoURL?.trim() || '';
+      const avatarSource = String(profile.avatar || '').trim() || String(fallbackAvatar || '').trim();
       const avatarUrl = resolveAvatarUrl(avatarSource);
       if (avatarUrl) {
         const img = document.createElement('img');
@@ -2479,13 +2599,13 @@
       });
       const viewerUid = normalizeUid(currentAuthUser?.uid);
       const normalizedProfileUid = normalizeUid(uid);
-      const followerCount = getFollowerCount(normalizedProfileUid);
-      const followingCount = getResolvedFollowingCount(
+      const followerCount = view.followStats?.followers ?? getFollowerCount(normalizedProfileUid);
+      const followingCount = view.followStats?.following ?? getResolvedFollowingCount(
         normalizedProfileUid,
         profile.stats?.following ?? 0
       );
-      const viewerIsFollowing = !isOwnProfile && isFollowingProfile(viewerUid, normalizedProfileUid);
-      const showMutualTag = !isOwnProfile && isMutualFollow(viewerUid, normalizedProfileUid);
+      const viewerIsFollowing = !isOwnProfile && (view.followStats?.viewerIsFollowing ?? isFollowingProfile(viewerUid, normalizedProfileUid));
+      const showMutualTag = !isOwnProfile && (view.followStats?.isMutual ?? isMutualFollow(viewerUid, normalizedProfileUid));
 
       const bannerFill = document.getElementById('bannerFill');
       if (bannerFill) {
@@ -2530,7 +2650,12 @@
       renderTagList('gamesGrid', profile.games?.length ? profile.games : ['No favorite games yet'], 'game-chip');
       renderTagList('badgeRow', profile.badges?.length ? profile.badges : ['Newcomer'], 'badge');
       renderActivity(profile.activity?.length ? profile.activity : ['No recent activity yet.']);
-      buildAvatar('profileAvatar', profile, displayName);
+      buildAvatar(
+        'profileAvatar',
+        profile,
+        displayName,
+        isOwnProfile ? user?.photoURL : ''
+      );
       const visibleSections = hasVisibleProfileContent(profile, isOwnProfile);
       document.getElementById('aboutSection')?.toggleAttribute('hidden', !visibleSections.about);
       document.getElementById('gamesSection')?.toggleAttribute('hidden', !visibleSections.games);
@@ -2559,6 +2684,15 @@
       }
       try {
         const view = await resolveProfileView(user);
+        view.profile.stats = {
+          ...PROFILE_TEMPLATE.stats,
+          ...(view.profile.stats || {}),
+          posts: await getProfilePostCount(view, view.profile.stats?.posts)
+        };
+        view.followStats = await getProfileFollowStats(
+          view.postOwnerUid || view.uid,
+          user?.uid || ''
+        );
         renderProfile(view);
         document.getElementById('loadingState')?.setAttribute('hidden', 'hidden');
         document.getElementById('errorState')?.setAttribute('hidden', 'hidden');
@@ -2576,25 +2710,37 @@
       if (!uid) return;
       window.location.href = `./messages.html?thread=${encodeURIComponent(uid)}`;
     });
-    document.getElementById('profileFollowBtn')?.addEventListener('click', () => {
-      const viewerUid = normalizeUid(currentAuthUser?.uid);
-      const targetUid = normalizeUid(currentProfileView?.uid);
+    document.getElementById('profileFollowBtn')?.addEventListener('click', async () => {
+      const followBtn = document.getElementById('profileFollowBtn');
+      const viewerUid = String(currentAuthUser?.uid || '').trim();
+      const targetUid = String(currentProfileView?.postOwnerUid || currentProfileView?.uid || '').trim();
       if (!viewerUid) {
         openBlockedActionModal('Sign in before following someone.');
         return;
       }
       if (!targetUid || currentProfileView?.isOwnProfile) return;
       const actorProfile = getStoredProfile(currentAuthUser);
-      const isNowFollowing = toggleFollowProfile(viewerUid, targetUid);
-      pushNotification(targetUid, {
-        type: isNowFollowing ? 'follow' : 'unfollow',
-        actorUid: viewerUid,
-        actorName: actorProfile?.displayName || actorProfile?.username || currentAuthUser?.displayName || currentAuthUser?.email?.split('@')[0] || 'Noctive User',
-        actorAvatar: actorProfile?.avatar || '',
-        body: isNowFollowing ? 'followed you' : 'unfollowed you'
-      });
-      if (currentProfileView) {
-        renderProfile(currentProfileView);
+      const isCurrentlyFollowing = currentProfileView?.followStats?.viewerIsFollowing
+        ?? isFollowingProfile(viewerUid, targetUid);
+      followBtn?.setAttribute('disabled', 'disabled');
+      try {
+        const isNowFollowing = await setSharedFollow(viewerUid, targetUid, !isCurrentlyFollowing);
+        pushNotification(targetUid, {
+          type: isNowFollowing ? 'follow' : 'unfollow',
+          actorUid: normalizeUid(viewerUid),
+          actorName: actorProfile?.displayName || actorProfile?.username || currentAuthUser?.displayName || currentAuthUser?.email?.split('@')[0] || 'Noctive User',
+          actorAvatar: actorProfile?.avatar || '',
+          body: isNowFollowing ? 'followed you' : 'unfollowed you'
+        });
+        if (currentProfileView) {
+          currentProfileView.followStats = await getProfileFollowStats(targetUid, viewerUid);
+          renderProfile(currentProfileView);
+        }
+      } catch (error) {
+        console.error('Could not update follow:', error);
+        window.alert('Could not update this follow right now.');
+      } finally {
+        followBtn?.removeAttribute('disabled');
       }
     });
     document.getElementById('profileShareBtn')?.addEventListener('click', async () => {
